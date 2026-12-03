@@ -233,12 +233,44 @@ pub fn machine() -> Option<String> {
     })
 }
 
-/// Short command name and full command line of a process.
-pub fn process_name(pid: u32) -> (String, String) {
-    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| format!("pid {pid}"));
-    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+/// Name and resident memory in bytes, from `/proc/<pid>/status`. Kernel
+/// threads have no `VmRSS` line and give `None`.
+pub fn parse_status(s: &str) -> Option<(String, u64)> {
+    let mut name = None;
+    let mut rss = None;
+    for line in s.lines() {
+        if let Some(v) = line.strip_prefix("Name:") {
+            name = Some(v.trim().to_owned());
+        } else if let Some(v) = line.strip_prefix("VmRSS:") {
+            rss = v
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|k| k * 1024);
+            break;
+        }
+    }
+    Some((name?, rss?))
+}
+
+/// Every user-space process with its name and resident memory.
+pub fn processes() -> Vec<(u32, String, u64)> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse::<u32>().ok()?;
+            let (name, rss) = parse_status(&fs::read_to_string(e.path().join("status")).ok()?)?;
+            Some((pid, name, rss))
+        })
+        .collect()
+}
+
+/// Full command line of a process, arguments joined by spaces.
+pub fn cmdline(pid: u32) -> String {
+    fs::read(format!("/proc/{pid}/cmdline"))
         .map(|b| {
             b.split(|&c| c == 0)
                 .filter(|a| !a.is_empty())
@@ -246,8 +278,15 @@ pub fn process_name(pid: u32) -> (String, String) {
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .unwrap_or_default();
-    (comm, cmdline)
+        .unwrap_or_default()
+}
+
+/// Short command name and full command line of a process.
+pub fn process_name(pid: u32) -> (String, String) {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| format!("pid {pid}"));
+    (comm, cmdline(pid))
 }
 
 #[cfg(test)]
@@ -310,6 +349,17 @@ mod tests {
                 (CoreKind::Other, "core")
             ]
         );
+    }
+
+    #[test]
+    fn status_name_and_rss() {
+        let s = "Name:\tgnome-system-mo\nUmask:\t0002\nState:\tS (sleeping)\nVmPeak:\t14300000 kB\nVmRSS:\t14205716 kB\nRssAnon:\t14158916 kB\n";
+        assert_eq!(
+            parse_status(s),
+            Some(("gnome-system-mo".to_owned(), 14205716 * 1024))
+        );
+        // Kernel threads have no resident memory line.
+        assert_eq!(parse_status("Name:\tkworker/0:1\nState:\tI (idle)\n"), None);
     }
 
     #[test]

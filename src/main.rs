@@ -5,6 +5,7 @@ mod app;
 mod gpu;
 mod kit;
 mod sampler;
+mod state;
 mod sys;
 mod theme;
 
@@ -20,18 +21,38 @@ OPTIONS:
     --screenshot <FILE>   Save a PNG of the window, then quit
     --after <SECONDS>     Wait this long before the screenshot [default: 3]
     --size <WxH>          Window size, e.g. 1280x900
+    --mini                Start as the small always-on-top window
     -V, --version         Print the version
     -h, --help            Print this help
 ";
 
 fn main() -> eframe::Result {
-    let launch = parse_args();
-    let size = launch.size.unwrap_or([1120.0, 640.0]);
-    let viewport = egui::ViewportBuilder::default()
-        .with_inner_size(size)
-        .with_min_inner_size([900.0, 600.0])
+    let mut launch = parse_args();
+    // A screenshot run neither reads nor writes the remembered state.
+    let saved = if launch.screenshot.is_some() {
+        state::Saved::default()
+    } else {
+        state::load()
+    };
+    launch.mini |= saved.mini;
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("SparkGauge")
         .with_app_id("sparkgauge");
+    viewport = if launch.mini {
+        let v = viewport
+            .with_inner_size(launch.size.unwrap_or(app::MINI_SIZE))
+            .with_min_inner_size(app::MINI_SIZE)
+            .with_decorations(false)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop);
+        match saved.mini_pos {
+            Some(p) => v.with_position(p),
+            None => v,
+        }
+    } else {
+        viewport
+            .with_inner_size(launch.size.unwrap_or(app::FULL_SIZE))
+            .with_min_inner_size(app::FULL_MIN_SIZE)
+    };
     let viewport = match icon() {
         Some(i) => viewport.with_icon(i),
         None => viewport,
@@ -55,7 +76,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "sparkgauge",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc, launch)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, launch, saved)))),
     )
 }
 
@@ -90,6 +111,7 @@ fn parse_args() -> Launch {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--screenshot" => l.screenshot = args.next().map(Into::into),
+            "--mini" => l.mini = true,
             "--after" => l.after = args.next().and_then(|s| s.parse().ok()).unwrap_or(3.0),
             "--size" => {
                 l.size = args.next().and_then(|s| {

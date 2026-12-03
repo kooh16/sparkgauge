@@ -34,15 +34,8 @@ pub struct GpuSample {
     pub power_w: Option<f32>,
     pub clock_mhz: Option<u32>,
     pub pstate: Option<u8>,
-    /// Processes holding GPU memory, largest first.
-    pub procs: Vec<GpuProc>,
-}
-
-impl GpuSample {
     /// Memory held by all GPU processes, in bytes.
-    pub fn used(&self) -> u64 {
-        self.procs.iter().map(|p| p.mem).sum()
-    }
+    pub used: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -77,9 +70,11 @@ impl Gpu {
         Ok((Gpu { nvml }, GpuInfo { name, driver, cuda }))
     }
 
-    pub fn sample(&self) -> GpuSample {
+    /// Readings of the device, and the processes holding GPU memory,
+    /// largest first. The list is kept apart so the history stays small.
+    pub fn sample(&self) -> (GpuSample, Vec<GpuProc>) {
         let Ok(d) = self.nvml.device_by_index(0) else {
-            return GpuSample::default();
+            return Default::default();
         };
         // A process can hold both a compute and a graphics context: keep the
         // larger figure rather than counting it twice.
@@ -109,14 +104,15 @@ impl Gpu {
             })
             .collect();
         procs.sort_by(|a, b| b.mem.cmp(&a.mem).then(a.pid.cmp(&b.pid)));
-        GpuSample {
+        let sample = GpuSample {
             util: d.utilization_rates().ok().map(|u| u.gpu as f32 / 100.0),
             temp_c: d.temperature(TemperatureSensor::Gpu).ok(),
             power_w: d.power_usage().ok().map(|mw| mw as f32 / 1000.0),
             clock_mhz: d.clock_info(Clock::Graphics).ok(),
             pstate: d.performance_state().ok().and_then(pstate_number),
-            procs,
-        }
+            used: procs.iter().map(|p| p.mem).sum(),
+        };
+        (sample, procs)
     }
 }
 

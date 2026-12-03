@@ -65,6 +65,11 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// Section title: coloured dot, spaced capitals, optional note on the right.
 pub fn section(ui: &mut Ui, title: &str, accent: Color32, note: &str) {
+    section_with(ui, title, accent, note, theme::TEXT_FAINT);
+}
+
+/// Section title whose note carries a colour of its own, for a warning.
+pub fn section_with(ui: &mut Ui, title: &str, accent: Color32, note: &str, note_color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(
@@ -85,13 +90,7 @@ pub fn section(ui: &mut Ui, title: &str, accent: Color32, note: &str) {
         theme::TEXT_DIM,
     );
     if !note.is_empty() {
-        text_right(
-            p,
-            rect.right_center(),
-            note,
-            theme::cond(13.0),
-            theme::TEXT_FAINT,
-        );
+        text_right(p, rect.right_center(), note, theme::cond(13.0), note_color);
     }
 }
 
@@ -125,6 +124,42 @@ pub fn chip_width(p: &Painter, s: &str) -> f32 {
     ))
     .size()
     .x + 14.0
+}
+
+/// A horizontal bar split into parts, left to right, over a dark track for
+/// the rest. `bg` is the surface around the bar: it draws the separators and
+/// rounds the corners. Returns the rectangle of each part.
+pub fn split_bar(
+    p: &Painter,
+    bar: Rect,
+    parts: &[(f32, Color32)],
+    total: f32,
+    bg: Color32,
+) -> Vec<Rect> {
+    p.rect_filled(bar, 5, theme::BG0);
+    let clip = p.with_clip_rect(bar);
+    let mut x = bar.left();
+    let mut out = Vec::with_capacity(parts.len());
+    for (v, color) in parts {
+        let w = (bar.width() * v / total.max(1.0)).max(0.0);
+        let r = Rect::from_min_max(pos2(x, bar.top()), pos2(x + w, bar.bottom()));
+        if w > 0.0 {
+            clip.rect_filled(r, 0, *color);
+            if w > 3.0 {
+                clip.vline(r.right(), bar.y_range(), Stroke::new(1.5_f32, bg));
+            }
+        }
+        out.push(r);
+        x += w;
+    }
+    // Rounded corners painted over the square parts.
+    p.rect_stroke(
+        bar.expand(1.0),
+        6,
+        Stroke::new(2.0_f32, bg),
+        StrokeKind::Inside,
+    );
+    out
 }
 
 /// One reading of a stat row.

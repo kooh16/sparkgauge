@@ -7,12 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::gpu::{Gpu, GpuInfo, GpuSample};
+use crate::gpu::{Gpu, GpuInfo, GpuProc, GpuSample};
 use crate::sys::{self, CoreKind, CpuTimes, MemInfo};
 
 pub const PERIOD: Duration = Duration::from_millis(500);
 /// Five minutes of history.
 pub const CAPACITY: usize = 600;
+/// The process ranking reads every `/proc/<pid>/status`: once every two
+/// seconds is enough for something that changes this slowly.
+const RANK_EVERY: u32 = 4;
+/// Processes kept in the memory ranking.
+pub const RANKED: usize = 6;
 
 /// The unified memory split into four parts that add up to the total.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -71,10 +76,55 @@ pub struct HostInfo {
     pub disks: Vec<String>,
 }
 
+/// A process and the memory it holds on each side.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemProc {
+    pub pid: u32,
+    pub name: String,
+    pub cmdline: String,
+    /// Resident memory: what the process holds on the CPU side.
+    pub rss: u64,
+    /// GPU memory reported by NVML. On the GB10 it is not part of the RSS.
+    pub gpu: u64,
+}
+
+impl MemProc {
+    pub fn total(&self) -> u64 {
+        self.rss + self.gpu
+    }
+}
+
+/// The `n` processes holding the most memory, CPU and GPU sides added.
+pub fn rank(procs: Vec<(u32, String, u64)>, gpu: &[GpuProc], n: usize) -> Vec<MemProc> {
+    let mut v: Vec<MemProc> = procs
+        .into_iter()
+        .map(|(pid, name, rss)| MemProc {
+            pid,
+            gpu: gpu.iter().find(|g| g.pid == pid).map_or(0, |g| g.mem),
+            name,
+            cmdline: String::new(),
+            rss,
+        })
+        .collect();
+    v.sort_by(|a, b| b.total().cmp(&a.total()).then(a.pid.cmp(&b.pid)));
+    v.truncate(n);
+    for p in &mut v {
+        p.cmdline = sys::cmdline(p.pid);
+    }
+    v
+}
+
 pub struct Shared {
     pub info: HostInfo,
     pub history: VecDeque<Sample>,
     pub uptime: Option<u64>,
+    /// Processes holding GPU memory, largest first, as of the last sample.
+    pub gpu_procs: Vec<GpuProc>,
+    /// Processes holding the most memory, largest first.
+    pub ranked: Vec<MemProc>,
+    /// Set by the window: the mini window does not show the ranking, so
+    /// the sampler skips the walk over every process.
+    pub want_ranking: bool,
 }
 
 impl Shared {
@@ -126,6 +176,9 @@ pub fn spawn(ctx: egui::Context) -> Arc<Mutex<Shared>> {
         info,
         history: VecDeque::with_capacity(CAPACITY),
         uptime: sys::uptime_secs(),
+        gpu_procs: Vec::new(),
+        ranked: Vec::new(),
+        want_ranking: true,
     }));
     let out = shared.clone();
     thread::Builder::new()
@@ -133,17 +186,25 @@ pub fn spawn(ctx: egui::Context) -> Arc<Mutex<Shared>> {
         .spawn(move || {
             let mut prev = read_counters(&disks);
             let mut next = Instant::now() + PERIOD;
+            let mut tick: u32 = 0;
             loop {
                 thread::sleep(next.saturating_duration_since(Instant::now()));
                 next += PERIOD;
                 let now = read_counters(&disks);
                 let dt = now.at.duration_since(prev.at).as_secs_f64().max(1e-3);
                 let rate = |a: u64, b: u64| a.saturating_sub(b) as f64 / dt;
-                let gpu = gpu.as_ref().map(Gpu::sample);
+                let (gpu, gpu_procs) = match gpu.as_ref().map(Gpu::sample) {
+                    Some((g, p)) => (Some(g), p),
+                    None => (None, Vec::new()),
+                };
+                let want = out.lock().unwrap_or_else(|e| e.into_inner()).want_ranking;
+                let ranked = (want && tick.is_multiple_of(RANK_EVERY))
+                    .then(|| rank(sys::processes(), &gpu_procs, RANKED));
+                tick = tick.wrapping_add(1);
                 let mem =
                     sys::parse_meminfo(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
                 let sample = Sample {
-                    mem: MemSplit::new(mem, gpu.as_ref().map(GpuSample::used).unwrap_or(0)),
+                    mem: MemSplit::new(mem, gpu.as_ref().map_or(0, |g| g.used)),
                     cpu: now.cpu.usage_since(&prev.cpu),
                     cores: now
                         .cores
@@ -173,6 +234,10 @@ pub fn spawn(ctx: egui::Context) -> Arc<Mutex<Shared>> {
                     }
                     s.history.push_back(sample);
                     s.uptime = sys::uptime_secs();
+                    s.gpu_procs = gpu_procs;
+                    if let Some(r) = ranked {
+                        s.ranked = r;
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -235,6 +300,27 @@ mod tests {
         let s = MemSplit::new(m, 40);
         assert_eq!((s.gpu, s.cpu), (10, 0));
         assert_eq!(s.gpu + s.cpu + s.cache + s.free, s.total);
+    }
+
+    #[test]
+    fn ranking_adds_gpu_memory_to_rss() {
+        let procs = vec![
+            (10, "llama-server".to_owned(), 12 * GIB),
+            (20, "gnome-system-mo".to_owned(), 14 * GIB),
+            (30, "bash".to_owned(), 1 << 20),
+        ];
+        let gpu = [GpuProc {
+            pid: 10,
+            name: "llama-server".to_owned(),
+            cmdline: String::new(),
+            mem: 28 * GIB,
+        }];
+        let r = rank(procs, &gpu, 2);
+        assert_eq!(
+            r.iter().map(|p| (p.pid, p.total())).collect::<Vec<_>>(),
+            vec![(10, 40 * GIB), (20, 14 * GIB)]
+        );
+        assert_eq!((r[0].rss, r[0].gpu), (12 * GIB, 28 * GIB));
     }
 
     #[test]

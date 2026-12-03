@@ -32,6 +32,10 @@ GPU in it.
 - **Unified memory** split into four parts that add up to the total — GPU,
   CPU, reclaimable cache, free — as a bar broken down per GPU process, plus a
   stacked history.
+- **Largest processes**: the six processes holding the most memory, CPU and
+  GPU sides added, so a program that slowly eats the RAM shows up at once.
+- **Low memory** warning: the available memory turns orange under 10 % of
+  the total and red under 5 %.
 - **GPU**: utilization, temperature, power, clock, performance state, and
   the processes holding GPU memory with their command lines.
 - **CPU**: overall usage, one bar per core grouped by cluster (10 × Cortex-X925
@@ -41,6 +45,11 @@ GPU in it.
   bridges, veth pairs and loop devices do not count twice.
 - One-minute or five-minute history, with a read-out under the pointer on
   every chart.
+- A **mini window** for a corner of the screen (the MINI button, or
+  `--mini`): available memory, the memory bar, and the GPU and CPU loads with
+  their temperatures, always on top. Drag it anywhere; double-click it, or use
+  its right-click menu, to get the full window back. SparkGauge reopens in the
+  mode and at the place you left it.
 
 It samples twice a second and only repaints when a new sample arrives.
 
@@ -103,8 +112,10 @@ cargo run --release
 ## Command line
 
 ```
-sparkgauge [--screenshot FILE [--after SECONDS]] [--size WxH]
+sparkgauge [--mini] [--screenshot FILE [--after SECONDS]] [--size WxH]
 ```
+
+`--mini` starts as the mini window.
 
 `--screenshot` saves a PNG of the window after `--after` seconds (default 3)
 and quits; the README screenshot is made that way.
